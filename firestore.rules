@@ -6,9 +6,9 @@ service cloud.firestore {
       allow read, write: if request.auth != null && request.auth.uid == userId;
     }
 
-    // 2. FloraFill (花と絵) - 認証ユーザー
+    // 2. FloraFill (花と絵) - ログイン本人限定で保護
     match /florafill_users/{userId}/{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if request.auth != null && request.auth.uid == userId;
     }
 
     // 3. Sliding Sudoku - ランキング公開閲覧 & 新規登録
@@ -23,12 +23,19 @@ service cloud.firestore {
       allow read, write: if request.auth != null;
     }
 
-    // 5. Virtual Art Gallery - 公開ギャラリー展示室
+    // 5. Virtual Art Gallery - 公開ギャラリー展示室（一般閲覧公開・正規スキーマ検証付き作成更新・削除完全禁止）
+    // ※/system は完全削除（読み書き全面禁止）
     match /rooms/{roomId} {
-      allow read, write: if true;
-    }
-    match /system/{docId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow create, update: if request.resource.data.arts is list
+                            && request.resource.data.arts.size() <= 50
+                            && ('room' in request.resource.data ? request.resource.data.room is string : true)
+                            && ('roomKey' in request.resource.data ? request.resource.data.roomKey is string : true)
+                            && ('artistName' in request.resource.data ? request.resource.data.artistName is string : true)
+                            && ('roomTitle' in request.resource.data ? request.resource.data.roomTitle is string : true)
+                            && ('wallColors' in request.resource.data ? request.resource.data.wallColors is map : true)
+                            && ('isUnlocked' in request.resource.data ? request.resource.data.isUnlocked is bool : true);
+      allow delete: if false;
     }
   }
 }
