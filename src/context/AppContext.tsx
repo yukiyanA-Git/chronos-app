@@ -5,6 +5,18 @@ import { auth, googleProvider, db } from '../firebase';
 import { signInWithPopup, signOut, onAuthStateChanged, type User } from 'firebase/auth';
 import { doc, setDoc, onSnapshot, getDoc, getDocFromServer } from 'firebase/firestore';
 import { INITIAL_PRESET_DATA } from '../initialData';
+import {
+    EMPTY_DATA,
+    sanitizeData,
+    mergeAppData,
+    cleanForFirestore,
+    hasUnsyncedLocalChanges,
+    tombstoneKey,
+    addTombstones,
+    removeTombstones,
+    mergeDeletedItems,
+    extractAllItemKeys
+} from '../utils/syncMerge';
 
 interface AppContextProps {
     data: AppData;
@@ -73,105 +85,6 @@ interface AppContextProps {
     isPremium: boolean;
     setIsPremium: (val: boolean) => void;
 }
-
-const DEFAULT_TIMETABLE_NAME = '通常出勤';
-
-const DEFAULT_PERIODS: Period[] = [
-    { num: 1, start: '09:00', end: '09:30' },
-    { num: 2, start: '09:30', end: '11:30' },
-    { num: 3, start: '11:30', end: '12:30' },
-    { num: 4, start: '12:30', end: '15:00' },
-    { num: 5, start: '15:00', end: '18:00' }
-];
-
-const EMPTY_DATA: AppData = {
-    timetable: {
-        name: DEFAULT_TIMETABLE_NAME,
-        periods: DEFAULT_PERIODS,
-        cells: {}
-    },
-    events: [],
-    memos: [],
-    stickies: [],
-    stickyFolders: [],
-    notebookNotes: [],
-    isPremium: false
-};
-
-// どんなデータが入っていてもクラッシュさせない安全ガード関数
-const sanitizeData = (raw: any): AppData => {
-    if (!raw || typeof raw !== 'object') return EMPTY_DATA;
-    return {
-        timetable: {
-            name: raw.timetable?.name || DEFAULT_TIMETABLE_NAME,
-            periods: Array.isArray(raw.timetable?.periods) && raw.timetable.periods.length > 0 ? raw.timetable.periods : DEFAULT_PERIODS,
-            cells: raw.timetable?.cells && typeof raw.timetable.cells === 'object' ? raw.timetable.cells : {}
-        },
-        events: Array.isArray(raw.events) ? raw.events : [],
-        memos: Array.isArray(raw.memos) ? raw.memos : [],
-        stickies: Array.isArray(raw.stickies) ? raw.stickies : [],
-        stickyFolders: Array.isArray(raw.stickyFolders) ? raw.stickyFolders : [],
-        notebookNotes: Array.isArray(raw.notebookNotes) ? raw.notebookNotes : [],
-        isPremium: typeof raw.isPremium === 'boolean' ? raw.isPremium : false
-    };
-};
-
-// 2つのデータを安全に合体（マージ）するスマート関数
-const mergeAppData = (base: AppData, incoming: AppData): AppData => {
-    // 付箋の統合 (ID重複排除)
-    const stickyMap = new Map<string, StickyNote>();
-    (base.stickies || []).forEach(s => stickyMap.set(s.id, s));
-    (incoming.stickies || []).forEach(s => stickyMap.set(s.id, s));
-
-    // 付箋フォルダーの統合 (ID重複排除)
-    const folderMap = new Map<string, any>();
-    (base.stickyFolders || []).forEach(f => folderMap.set(f.id, f));
-    (incoming.stickyFolders || []).forEach(f => folderMap.set(f.id, f));
-
-    // カレンダー予定の統合 (ID重複排除)
-    const eventMap = new Map<string, CalendarEvent>();
-    (base.events || []).forEach(e => eventMap.set(e.id, e));
-    (incoming.events || []).forEach(e => eventMap.set(e.id, e));
-
-    // メモの統合 (ID重複排除)
-    const memoMap = new Map<string, Memo>();
-    (base.memos || []).forEach(m => memoMap.set(m.id, m));
-    (incoming.memos || []).forEach(m => memoMap.set(m.id, m));
-
-    // ノートの統合 (ID重複排除)
-    const notebookMap = new Map<string, NotebookNote>();
-    (base.notebookNotes || []).forEach(n => notebookMap.set(n.id, n));
-    (incoming.notebookNotes || []).forEach(n => notebookMap.set(n.id, n));
-
-    // 時間割セルの統合 (両方にあるコマをすべて保持)
-    const mergedCells = {
-        ...(base.timetable?.cells || {}),
-        ...(incoming.timetable?.cells || {})
-    };
-
-    return {
-        timetable: {
-            name: incoming.timetable?.name || base.timetable?.name || DEFAULT_TIMETABLE_NAME,
-            periods: (incoming.timetable?.periods && incoming.timetable.periods.length > 0) ? incoming.timetable.periods : base.timetable?.periods || DEFAULT_PERIODS,
-            cells: mergedCells
-        },
-        events: Array.from(eventMap.values()),
-        memos: Array.from(memoMap.values()),
-        stickies: Array.from(stickyMap.values()),
-        stickyFolders: Array.from(folderMap.values()),
-        notebookNotes: Array.from(notebookMap.values()),
-        isPremium: !!(incoming.isPremium || base.isPremium)
-    };
-};
-
-// Firestore用に全オブジェクトを100%安全なプレーンJSONへ不可逆変換・クリーン化する関数
-const cleanForFirestore = (data: AppData): any => {
-    const sanitized = sanitizeData(data);
-    return JSON.parse(JSON.stringify(sanitized, (_, value) => {
-        if (value === undefined) return null;
-        return value;
-    }));
-};
 
 const AppContext = createContext<AppContextProps | undefined>(undefined);
 
@@ -257,12 +170,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         setData(mergedData);
                         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(mergedData));
 
-                        // もしローカルから新しく合体されたデータがあればクラウドにも即時反映
-                        if (currentLocal && (
-                            (mergedData.notebookNotes?.length || 0) > (cloudData.notebookNotes?.length || 0) ||
-                            (mergedData.stickies?.length || 0) > (cloudData.stickies?.length || 0) ||
-                            (mergedData.events?.length || 0) > (cloudData.events?.length || 0)
-                        )) {
+                        // サーバー確定済みスナップショット時のみ、ローカルに未反映の差分（新規作成・削除墓標・リセット世代）があればクラウドへ書き戻す
+                        // hasPendingWrites === true の間はローカル書き込み中のキャッシュ通知のため、競合防止のため書き戻さない
+                        if (!snapshot.metadata.hasPendingWrites && hasUnsyncedLocalChanges(mergedData, cloudData)) {
                             setDoc(userDocRef, cleanForFirestore(mergedData)).catch(console.error);
                         }
 
@@ -433,18 +343,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // 時間割セル更新
     const updateTimetableCell = (dayIdx: number, periodIdx: number, cell: TimetableCell | null) => {
         const key = `${dayIdx}-${periodIdx}`;
+        const cellTombstone = tombstoneKey('timetableCell', key);
         const newCells = { ...data.timetable.cells };
+        let nextDeletedItems = data.deletedItems || [];
         if (cell) {
             newCells[key] = cell;
+            nextDeletedItems = removeTombstones(nextDeletedItems, [cellTombstone]);
         } else {
             delete newCells[key];
+            nextDeletedItems = addTombstones(nextDeletedItems, [cellTombstone]);
         }
         saveData({
             ...data,
             timetable: {
                 ...data.timetable,
                 cells: newCells
-            }
+            },
+            deletedItems: nextDeletedItems
         });
     };
 
@@ -482,7 +397,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const deleteCalendarEvent = (id: string) => {
         saveData({
             ...data,
-            events: data.events.filter(ev => ev.id !== id)
+            events: data.events.filter(ev => ev.id !== id),
+            deletedItems: addTombstones(data.deletedItems, [tombstoneKey('event', id)])
         });
     };
 
@@ -515,7 +431,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const deleteMemo = (id: string) => {
         saveData({
             ...data,
-            memos: data.memos.filter(m => m.id !== id)
+            memos: data.memos.filter(m => m.id !== id),
+            deletedItems: addTombstones(data.deletedItems, [tombstoneKey('memo', id)])
         });
     };
 
@@ -599,7 +516,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const deleteSticky = (id: string) => {
         saveData({
             ...data,
-            stickies: (data.stickies || []).filter(s => s.id !== id)
+            stickies: (data.stickies || []).filter(s => s.id !== id),
+            deletedItems: addTombstones(data.deletedItems, [tombstoneKey('sticky', id)])
         });
     };
 
@@ -656,7 +574,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveData({
             ...data,
             stickyFolders: (data.stickyFolders || []).filter(f => f.id !== id),
-            stickies: (data.stickies || []).map(s => s.folderId === id ? { ...s, folderId: undefined } : s)
+            stickies: (data.stickies || []).map(s => s.folderId === id ? { ...s, folderId: undefined } : s),
+            deletedItems: addTombstones(data.deletedItems, [tombstoneKey('stickyFolder', id)])
         });
     };
 
@@ -708,7 +627,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const deleteNotebookNote = (id: string) => {
         saveData({
             ...data,
-            notebookNotes: (data.notebookNotes || []).filter(n => n.id !== id)
+            notebookNotes: (data.notebookNotes || []).filter(n => n.id !== id),
+            deletedItems: addTombstones(data.deletedItems, [tombstoneKey('notebook', id)])
         });
     };
 
@@ -747,7 +667,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const json = LZString.decompressFromEncodedURIComponent(compressed);
             if (!json) return false;
             const parsed = sanitizeData(JSON.parse(json));
-            setData(parsed);
+            const importedKeys = extractAllItemKeys(parsed);
+            saveData({
+                ...parsed,
+                deletedItems: removeTombstones(
+                    mergeDeletedItems(data.deletedItems, parsed.deletedItems),
+                    importedKeys
+                )
+            });
             return true;
         } catch (e) {
             console.error('Failed to import data', e);
@@ -759,7 +686,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const importFromJSON = (jsonText: string): boolean => {
         try {
             const parsed = sanitizeData(JSON.parse(jsonText));
-            setData(parsed);
+            const importedKeys = extractAllItemKeys(parsed);
+            saveData({
+                ...parsed,
+                deletedItems: removeTombstones(
+                    mergeDeletedItems(data.deletedItems, parsed.deletedItems),
+                    importedKeys
+                )
+            });
             return true;
         } catch (e) {
             console.error('Failed to import JSON', e);
@@ -769,12 +703,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // プリセットデータの復元（デモサンプルデータ復元）
     const restorePresetData = () => {
-        saveData(INITIAL_PRESET_DATA);
+        const presetKeys = extractAllItemKeys(INITIAL_PRESET_DATA);
+        saveData({
+            ...INITIAL_PRESET_DATA,
+            deletedItems: removeTombstones(data.deletedItems, presetKeys)
+        });
     };
 
-    // 全リセット (ローカルおよびクラウドを完全クリア)
+    // 全リセット (ローカルおよびクラウドを完全クリア・別端末からの復活防止)
     const resetAllData = () => {
-        saveData(EMPTY_DATA);
+        const nowIso = new Date().toISOString();
+        const allKeys = extractAllItemKeys(data);
+        const deletedItems = addTombstones(data.deletedItems, allKeys, nowIso);
+        saveData({
+            ...EMPTY_DATA,
+            deletedItems,
+            resetAt: nowIso
+        });
     };
 
     // この端末の全データをGoogleクラウドへ明示的ダイレクト送信保存 (SDK通信が阻害された場合はHTTP REST APIで直通強行送信)
@@ -899,7 +844,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     },
                     isPremium: {
                         booleanValue: !!clean.isPremium
-                    }
+                    },
+                    deletedItems: {
+                        arrayValue: {
+                            values: (clean.deletedItems || []).map(d => ({
+                                mapValue: {
+                                    fields: {
+                                        key: { stringValue: d.key },
+                                        deletedAt: { stringValue: d.deletedAt }
+                                    }
+                                }
+                            }))
+                        }
+                    },
+                    ...(clean.resetAt ? { resetAt: { stringValue: clean.resetAt } } : {})
                 }
             };
 
@@ -957,7 +915,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             } else {
                 merged = data;
             }
-            await setDoc(userDocRef, JSON.parse(JSON.stringify(merged)));
+            await setDoc(userDocRef, cleanForFirestore(merged));
             setData(merged);
             localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(merged));
         } catch (e) {

@@ -96,6 +96,11 @@ export interface NotebookNote {
     pageNumber?: number;      // ノート内でのページ番号
 }
 
+export interface DeletedItem {
+    key: string;       // 例: "event:<id>", "memo:<id>", "sticky:<id>", "stickyFolder:<id>", "notebook:<id>", "timetableCell:<key>"
+    deletedAt: string; // ISO 8601
+}
+
 export interface AppData {
     timetable: Timetable;
     events: CalendarEvent[];
@@ -104,4 +109,6 @@ export interface AppData {
     stickyFolders: StickyFolder[];
     notebookNotes?: NotebookNote[];
     isPremium?: boolean;
+    deletedItems?: DeletedItem[];
+    resetAt?: string;
 }
